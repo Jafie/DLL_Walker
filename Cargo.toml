@@ -1,0 +1,8 @@
+[package]
+name = "mfk-header-checker"
+version = "0.1.0"
+edition = "2024"
+description = "Recursively lists the DLL dependencies of a Windows .exe or .dll"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
