@@ -4,24 +4,37 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use crate::pe::{Import, PeInfo};
-use crate::resolver::{Resolution, Resolver};
+use crate::resolver::{Resolution, Resolve};
 
+/// How one occurrence of a DLL in the tree was resolved.
+#[derive(Debug)]
 pub enum Status {
+    /// Found at this path; the node's children are its dependencies.
     Found(PathBuf),
     /// Found, and its dependencies were already expanded earlier in the tree.
     SeeAbove,
+    /// Not found in any searched directory.
     NotFound,
+    /// API set name: counts as found and has no children.
     ApiSet,
 }
 
+/// One imported DLL in the dependency tree.
+#[derive(Debug)]
 pub struct Node {
+    /// DLL name as written in the importing file.
     pub name: String,
+    /// Imported through the delay-load table.
     pub delay: bool,
     pub status: Status,
+    /// Dependencies of this DLL; empty unless `status` is [`Status::Found`].
     pub children: Vec<Node>,
 }
 
+/// Result of a walk: the tree, plus every found and missing DLL listed once.
+#[derive(Debug)]
 pub struct Report {
+    /// Direct imports of the root, each with its subtree.
     pub dependencies: Vec<Node>,
     /// Lowercase name -> name as first seen, for located DLLs (API sets included).
     pub found: BTreeMap<String, String>,
@@ -41,6 +54,7 @@ impl Report {
     }
 }
 
+/// What the first visit of a DLL name concluded.
 #[derive(Clone, Copy)]
 enum Seen {
     Found,
@@ -48,9 +62,17 @@ enum Seen {
     ApiSet,
 }
 
+/// Builds the dependency tree of `root`, a file named `root_name`, looking each DLL name up
+/// with `resolver` only once.
+///
 /// With `include_delay` false, delay-loaded imports are skipped at every level, along with
 /// everything reachable only through them, so the report covers what loads at startup.
-pub fn walk(root_name: &str, root: &PeInfo, resolver: &Resolver, include_delay: bool) -> Report {
+pub fn walk(
+    root_name: &str,
+    root: &PeInfo,
+    resolver: &impl Resolve,
+    include_delay: bool,
+) -> Report {
     let mut walker = Walker {
         resolver,
         include_delay,
@@ -59,7 +81,9 @@ pub fn walk(root_name: &str, root: &PeInfo, resolver: &Resolver, include_delay: 
         missing: BTreeMap::new(),
     };
     // The root counts as already expanded, so an import cycle back to it prints "(see above)".
-    walker.seen.insert(root_name.to_ascii_lowercase(), Seen::Found);
+    walker
+        .seen
+        .insert(root_name.to_ascii_lowercase(), Seen::Found);
     let dependencies = walker.children(root);
     Report {
         dependencies,
@@ -68,15 +92,15 @@ pub fn walk(root_name: &str, root: &PeInfo, resolver: &Resolver, include_delay: 
     }
 }
 
-struct Walker<'a> {
-    resolver: &'a Resolver,
+struct Walker<'a, R> {
+    resolver: &'a R,
     include_delay: bool,
     seen: HashMap<String, Seen>,
     found: BTreeMap<String, String>,
     missing: BTreeMap<String, String>,
 }
 
-impl Walker<'_> {
+impl<R: Resolve> Walker<'_, R> {
     fn children(&mut self, info: &PeInfo) -> Vec<Node> {
         let include_delay = self.include_delay;
         info.imports
@@ -123,5 +147,172 @@ impl Walker<'_> {
             Seen::NotFound => &mut self.missing,
         };
         list.insert(key, name.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+    use std::path::Path;
+
+    use super::*;
+    use crate::test_support::{FakeResolver, pe_info};
+
+    /// One line per node, indented by two spaces per level, with its markers.
+    fn outline(nodes: &[Node]) -> String {
+        fn write(nodes: &[Node], depth: usize, out: &mut String) {
+            for node in nodes {
+                let delay = if node.delay { " [delay]" } else { "" };
+                let status = match node.status {
+                    Status::Found(_) => "",
+                    Status::SeeAbove => " (see above)",
+                    Status::NotFound => " NOT FOUND",
+                    Status::ApiSet => " [API set]",
+                };
+                let indent = "  ".repeat(depth);
+                writeln!(out, "{indent}{}{delay}{status}", node.name).unwrap();
+                write(&node.children, depth + 1, out);
+            }
+        }
+        let mut out = String::new();
+        write(nodes, 0, &mut out);
+        out
+    }
+
+    fn names(list: &BTreeMap<String, String>) -> Vec<&str> {
+        list.values().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn each_dll_is_resolved_and_expanded_once() {
+        let resolver = FakeResolver::default()
+            .dll(r"C:\app\a.dll", &["c.dll"], &[])
+            .dll(r"C:\app\b.dll", &["c.dll"], &[])
+            .dll(r"C:\app\c.dll", &[], &[]);
+        let report = walk(
+            "app.exe",
+            &pe_info(&["a.dll", "b.dll"], &[]),
+            &resolver,
+            false,
+        );
+
+        assert_eq!(
+            outline(&report.dependencies),
+            "a.dll\n  c.dll\nb.dll\n  c.dll (see above)\n"
+        );
+        assert!(
+            matches!(&report.dependencies[0].status, Status::Found(path) if path == Path::new(r"C:\app\a.dll"))
+        );
+        assert_eq!(resolver.lookups(), ["a.dll", "c.dll", "b.dll"]);
+        assert_eq!(names(&report.found), ["a.dll", "b.dll", "c.dll"]);
+        assert!(report.missing.is_empty());
+    }
+
+    #[test]
+    fn import_cycles_terminate() {
+        let resolver = FakeResolver::default()
+            .dll(r"C:\app\a.dll", &["b.dll"], &[])
+            .dll(r"C:\app\b.dll", &["a.dll", "APP.EXE"], &[]);
+        let report = walk("app.exe", &pe_info(&["a.dll"], &[]), &resolver, false);
+
+        assert_eq!(
+            outline(&report.dependencies),
+            "a.dll\n  b.dll\n    a.dll (see above)\n    APP.EXE (see above)\n"
+        );
+        assert_eq!(names(&report.found), ["a.dll", "b.dll"]);
+    }
+
+    #[test]
+    fn missing_dll_is_listed_once_but_shown_everywhere() {
+        let resolver = FakeResolver::default().dll(r"C:\app\a.dll", &["gone.dll"], &[]);
+        let report = walk(
+            "app.exe",
+            &pe_info(&["gone.dll", "a.dll"], &[]),
+            &resolver,
+            false,
+        );
+
+        assert_eq!(
+            outline(&report.dependencies),
+            "gone.dll NOT FOUND\na.dll\n  gone.dll NOT FOUND\n"
+        );
+        assert_eq!(resolver.lookups(), ["gone.dll", "a.dll"]);
+        assert_eq!(names(&report.missing), ["gone.dll"]);
+    }
+
+    #[test]
+    fn delay_loaded_dlls_are_checked_only_on_request() {
+        let resolver = FakeResolver::default()
+            .dll(r"C:\app\a.dll", &[], &["lazy.dll"])
+            .dll(r"C:\app\lazy.dll", &["only-via-lazy.dll"], &[]);
+        let root = pe_info(&["a.dll"], &["gone.dll"]);
+
+        let startup = walk("app.exe", &root, &resolver, false);
+        assert_eq!(outline(&startup.dependencies), "a.dll\n");
+        assert_eq!(resolver.lookups(), ["a.dll"]);
+        assert!(startup.missing.is_empty());
+
+        let run_time = walk("app.exe", &root, &resolver, true);
+        assert_eq!(
+            outline(&run_time.dependencies),
+            "a.dll\n  lazy.dll [delay]\n    only-via-lazy.dll NOT FOUND\ngone.dll [delay] NOT FOUND\n"
+        );
+        assert_eq!(names(&run_time.missing), ["gone.dll", "only-via-lazy.dll"]);
+    }
+
+    #[test]
+    fn names_match_case_insensitively_and_keep_the_first_spelling() {
+        let resolver = FakeResolver::default()
+            .dll(r"C:\Windows\System32\kernel32.dll", &[], &[])
+            .dll(r"C:\app\a.dll", &["kernel32.dll"], &[]);
+        let report = walk(
+            "app.exe",
+            &pe_info(&["KERNEL32.dll", "a.dll"], &[]),
+            &resolver,
+            false,
+        );
+
+        assert_eq!(
+            outline(&report.dependencies),
+            "KERNEL32.dll\na.dll\n  kernel32.dll (see above)\n"
+        );
+        assert_eq!(names(&report.found), ["a.dll", "KERNEL32.dll"]);
+    }
+
+    #[test]
+    fn direct_found_lists_located_direct_imports_only() {
+        let resolver = FakeResolver::default()
+            .dll(r"C:\app\a.dll", &["b.dll", "indirect.dll"], &[])
+            .dll(r"C:\app\b.dll", &[], &[])
+            .dll(r"C:\app\indirect.dll", &[], &[]);
+        let root = pe_info(
+            &[
+                "a.dll",
+                "b.dll",
+                "api-ms-win-core-file-l1-1-0.dll",
+                "gone.dll",
+            ],
+            &[],
+        );
+        let report = walk("app.exe", &root, &resolver, false);
+
+        // b.dll is "(see above)" as a direct import, since a.dll reached it first.
+        assert_eq!(
+            outline(&report.dependencies),
+            "a.dll\n  b.dll\n  indirect.dll\nb.dll (see above)\napi-ms-win-core-file-l1-1-0.dll [API set]\ngone.dll NOT FOUND\n"
+        );
+        assert_eq!(
+            names(&report.direct_found()),
+            ["a.dll", "api-ms-win-core-file-l1-1-0.dll", "b.dll"]
+        );
+        assert_eq!(
+            names(&report.found),
+            [
+                "a.dll",
+                "api-ms-win-core-file-l1-1-0.dll",
+                "b.dll",
+                "indirect.dll"
+            ]
+        );
     }
 }

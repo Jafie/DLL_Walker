@@ -6,56 +6,51 @@ use std::path::{Path, PathBuf};
 
 use crate::pe::{self, PeInfo};
 
+/// Outcome of looking up one DLL name.
+#[derive(Debug, Clone)]
 pub enum Resolution {
+    /// A usable image exists at `path`; `info` holds its parsed headers.
     Found { path: PathBuf, info: PeInfo },
+    /// No searched directory holds a usable image with that name.
     NotFound,
     /// Virtual `api-ms-win-*` / `ext-ms-*` name, mapped to a real DLL by the loader.
     ApiSet,
 }
 
+/// Looks DLLs up by name. [`Resolver`] searches the disk; tests substitute in-memory fakes.
+pub trait Resolve {
+    /// Locates the DLL called `name`.
+    fn resolve(&self, name: &str) -> Resolution;
+}
+
+/// Resolves DLL names against the directories of the standard DLL search order.
 pub struct Resolver {
     dirs: Vec<PathBuf>,
     is_64bit: bool,
 }
 
 impl Resolver {
-    /// `app_dir` is the directory of the inspected file; `is_64bit` selects System32 vs
-    /// SysWOW64 and rejects DLLs of the other bitness.
+    /// Builds the search order for a file in `app_dir`, reading `SystemRoot` (or `WINDIR`),
+    /// the current directory, and `PATH` from the environment. `is_64bit` selects `System32`
+    /// or `SysWOW64` and rejects DLLs of the other bitness.
     pub fn new(app_dir: &Path, is_64bit: bool) -> Self {
         let windir = env::var_os("SystemRoot")
             .or_else(|| env::var_os("WINDIR"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let system_dir = match windir.join("SysWOW64") {
-            wow64 if !is_64bit && wow64.is_dir() => wow64,
-            _ => windir.join("System32"),
-        };
-
-        let mut candidates = vec![
-            app_dir.to_path_buf(),
-            system_dir,
-            windir.join("System"),
-            windir,
-        ];
-        candidates.extend(env::current_dir());
-        if let Some(path) = env::var_os("PATH") {
-            candidates.extend(env::split_paths(&path));
-        }
-
-        let mut seen = HashSet::new();
-        let dirs = candidates
-            .into_iter()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .filter(|dir| {
-                let key = dir.to_string_lossy().to_lowercase();
-                seen.insert(key.trim_end_matches(['\\', '/']).to_owned())
-            })
-            .collect();
-
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let path = env::var_os("PATH").unwrap_or_default();
+        let dirs = search_dirs(
+            app_dir,
+            &windir,
+            is_64bit,
+            env::current_dir().ok(),
+            env::split_paths(&path),
+        );
         Self { dirs, is_64bit }
     }
+}
 
-    pub fn resolve(&self, name: &str) -> Resolution {
+impl Resolve for Resolver {
+    fn resolve(&self, name: &str) -> Resolution {
         if is_api_set(name) {
             return Resolution::ApiSet;
         }
@@ -75,6 +70,42 @@ impl Resolver {
     }
 }
 
+/// Lists the directories to search, in the loader's order: `app_dir`, the system directory,
+/// `<windir>\System`, `<windir>`, `current_dir`, then each entry of `path`. Empty entries and
+/// duplicates (compared case-insensitively, ignoring trailing separators) are dropped.
+fn search_dirs(
+    app_dir: &Path,
+    windir: &Path,
+    is_64bit: bool,
+    current_dir: Option<PathBuf>,
+    path: impl IntoIterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
+    let wow64 = windir.join("SysWOW64");
+    let system_dir = if !is_64bit && wow64.is_dir() {
+        wow64
+    } else {
+        windir.join("System32")
+    };
+
+    let mut seen = HashSet::new();
+    [
+        app_dir.to_path_buf(),
+        system_dir,
+        windir.join("System"),
+        windir.to_path_buf(),
+    ]
+    .into_iter()
+    .chain(current_dir)
+    .chain(path)
+    .filter(|dir| !dir.as_os_str().is_empty())
+    .filter(|dir| {
+        let key = dir.to_string_lossy().to_lowercase();
+        seen.insert(key.trim_end_matches(['\\', '/']).to_owned())
+    })
+    .collect()
+}
+
+/// Tells whether `name` is an API set, which the loader maps to a real DLL instead of searching for it.
 pub fn is_api_set(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.starts_with("api-ms-win-") || name.starts_with("ext-ms-")
@@ -82,7 +113,18 @@ pub fn is_api_set(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::test_support::{TempDir, pe_image};
+
+    /// Resolver searching the given subdirectories of `temp`, in order.
+    fn resolver(temp: &TempDir, dirs: &[&str], is_64bit: bool) -> Resolver {
+        Resolver {
+            dirs: dirs.iter().map(|dir| temp.path().join(dir)).collect(),
+            is_64bit,
+        }
+    }
 
     #[test]
     fn detects_api_set_names() {
@@ -95,17 +137,119 @@ mod tests {
 
     #[test]
     fn api_sets_are_not_looked_up_on_disk() {
-        let resolver = Resolver::new(Path::new("."), true);
-        assert!(matches!(resolver.resolve("api-ms-win-core-file-l1-1-0.dll"), Resolution::ApiSet));
+        let temp = TempDir::new("resolver-api-set");
+        temp.write(
+            "dlls/api-ms-win-core-file-l1-1-0.dll",
+            &pe_image(true, &[], &[]),
+        );
+        let resolver = resolver(&temp, &["dlls"], true);
+        assert!(matches!(
+            resolver.resolve("api-ms-win-core-file-l1-1-0.dll"),
+            Resolution::ApiSet
+        ));
     }
 
     #[test]
-    fn unknown_dll_is_not_found() {
-        let resolver = Resolver::new(Path::new("."), true);
+    fn first_directory_holding_the_dll_wins() {
+        let temp = TempDir::new("resolver-order");
+        let first = temp.write("first/foo.dll", &pe_image(true, &["bar.dll"], &[]));
+        temp.write("second/foo.dll", &pe_image(true, &[], &[]));
+        match resolver(&temp, &["missing", "first", "second"], true).resolve("foo.dll") {
+            Resolution::Found { path, info } => {
+                assert_eq!(path, first);
+                assert_eq!(info.imports.len(), 1);
+            }
+            other => panic!("expected foo.dll to be found, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unusable_candidates_are_skipped() {
+        let temp = TempDir::new("resolver-skip");
+        let wrong_bitness = temp.write("32-bit/foo.dll", &pe_image(false, &[], &[]));
+        temp.write("invalid/foo.dll", b"not a PE image");
+        fs::create_dir_all(temp.path().join("directory/foo.dll")).unwrap();
+        let usable = temp.write("64-bit/foo.dll", &pe_image(true, &[], &[]));
+        let unusable = ["32-bit", "invalid", "directory"];
+
+        let resolution =
+            resolver(&temp, &[&unusable[..], &["64-bit"]].concat(), true).resolve("foo.dll");
+        assert!(
+            matches!(resolution, Resolution::Found { ref path, .. } if *path == usable),
+            "{resolution:?}"
+        );
         assert!(matches!(
-            resolver.resolve("definitely-not-a-real-library-5f3a.dll"),
+            resolver(&temp, &unusable, true).resolve("foo.dll"),
             Resolution::NotFound
         ));
+        let resolution = resolver(&temp, &unusable, false).resolve("foo.dll");
+        assert!(
+            matches!(resolution, Resolution::Found { ref path, .. } if *path == wrong_bitness),
+            "{resolution:?}"
+        );
+    }
+
+    #[test]
+    fn search_order_follows_the_loader() {
+        let windir = PathBuf::from(r"X:\Windows");
+        let [app, cwd, tools, bin] =
+            [r"X:\app", r"X:\cwd", r"X:\tools", r"X:\bin"].map(PathBuf::from);
+        let dirs = search_dirs(
+            &app,
+            &windir,
+            true,
+            Some(cwd.clone()),
+            [tools.clone(), bin.clone()],
+        );
+        assert_eq!(
+            dirs,
+            [
+                app,
+                windir.join("System32"),
+                windir.join("System"),
+                windir,
+                cwd,
+                tools,
+                bin
+            ]
+        );
+    }
+
+    #[test]
+    fn thirty_two_bit_files_use_syswow64_when_present() {
+        let temp = TempDir::new("resolver-wow64");
+        let windir = temp.path();
+        let system_dir =
+            |is_64bit| search_dirs(Path::new("app"), windir, is_64bit, None, Vec::new())[1].clone();
+
+        assert_eq!(system_dir(false), windir.join("System32"));
+        fs::create_dir(windir.join("SysWOW64")).unwrap();
+        assert_eq!(system_dir(false), windir.join("SysWOW64"));
+        assert_eq!(system_dir(true), windir.join("System32"));
+    }
+
+    #[test]
+    fn empty_and_duplicate_directories_are_dropped() {
+        let windir = PathBuf::from(r"X:\Windows");
+        let app = PathBuf::from(r"X:\app");
+        let path = [
+            PathBuf::from(r"x:\APP\"),
+            PathBuf::new(),
+            windir.join("SYSTEM32"),
+            PathBuf::from(r"X:\tools"),
+            PathBuf::from(r"X:\Tools/"),
+        ];
+        let dirs = search_dirs(&app, &windir, true, None, path);
+        assert_eq!(
+            dirs,
+            [
+                app,
+                windir.join("System32"),
+                windir.join("System"),
+                windir,
+                PathBuf::from(r"X:\tools")
+            ]
+        );
     }
 
     #[cfg(all(windows, target_pointer_width = "64"))]
@@ -117,7 +261,7 @@ mod tests {
                 assert!(path.to_string_lossy().to_lowercase().contains("system32"));
                 assert!(info.is_64bit);
             }
-            _ => panic!("kernel32.dll should be found"),
+            other => panic!("kernel32.dll should be found, got {other:?}"),
         }
     }
 }
