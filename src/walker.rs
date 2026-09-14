@@ -29,6 +29,18 @@ pub struct Report {
     pub missing: BTreeMap<String, String>,
 }
 
+impl Report {
+    /// Lowercase name -> name, for located DLLs imported directly by the root (API sets included).
+    pub fn direct_found(&self) -> BTreeMap<String, String> {
+        self.dependencies
+            .iter()
+            // A direct import can be `SeeAbove` when an earlier sibling's subtree reached it first.
+            .filter(|node| !matches!(node.status, Status::NotFound))
+            .map(|node| (node.name.to_ascii_lowercase(), node.name.clone()))
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Seen {
     Found,
@@ -36,9 +48,12 @@ enum Seen {
     ApiSet,
 }
 
-pub fn walk(root_name: &str, root: &PeInfo, resolver: &Resolver) -> Report {
+/// With `include_delay` false, delay-loaded imports are skipped at every level, along with
+/// everything reachable only through them, so the report covers what loads at startup.
+pub fn walk(root_name: &str, root: &PeInfo, resolver: &Resolver, include_delay: bool) -> Report {
     let mut walker = Walker {
         resolver,
+        include_delay,
         seen: HashMap::new(),
         found: BTreeMap::new(),
         missing: BTreeMap::new(),
@@ -55,6 +70,7 @@ pub fn walk(root_name: &str, root: &PeInfo, resolver: &Resolver) -> Report {
 
 struct Walker<'a> {
     resolver: &'a Resolver,
+    include_delay: bool,
     seen: HashMap<String, Seen>,
     found: BTreeMap<String, String>,
     missing: BTreeMap<String, String>,
@@ -62,7 +78,12 @@ struct Walker<'a> {
 
 impl Walker<'_> {
     fn children(&mut self, info: &PeInfo) -> Vec<Node> {
-        info.imports.iter().map(|import| self.visit(import)).collect()
+        let include_delay = self.include_delay;
+        info.imports
+            .iter()
+            .filter(|import| include_delay || !import.delay)
+            .map(|import| self.visit(import))
+            .collect()
     }
 
     fn visit(&mut self, import: &Import) -> Node {
