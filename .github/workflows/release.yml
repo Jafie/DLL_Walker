@@ -1,0 +1,76 @@
+# Builds the Windows binary and publishes it as a GitHub release whenever a tag is pushed.
+# The release takes the name of the tag, and its notes list the changes since the previous one.
+name: Release
+
+on:
+  push:
+    tags: ["**"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Windows release
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # create the release and upload its files
+    env:
+      CARGO_TERM_COLOR: always
+      TARGET: x86_64-pc-windows-msvc
+      # Through the environment rather than ${{ }} in scripts, so a tag name is never run as code.
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Run the unit tests
+        run: cargo test --locked --release --target $env:TARGET
+
+      - name: Build
+        run: cargo build --locked --release --target $env:TARGET
+
+      - name: Check that the C runtime is linked statically
+        # dllchecker inspects itself. A VCRUNTIME140.dll import means that .cargo/config.toml
+        # was not applied, and the binary could load a planted copy of that DLL.
+        run: |
+          $exe = "target/$env:TARGET/release/dllchecker.exe"
+          $imports = & $exe --no-color -d $exe
+          $imports
+          if ($imports -match 'vcruntime') { throw "$exe imports the Visual C++ runtime" }
+
+      - name: Package
+        run: |
+          # A tag name may hold characters that a file name cannot, such as '/'.
+          $version = $env:TAG -replace '[^A-Za-z0-9._-]', '-'
+          $name = "dllchecker-$version-$env:TARGET"
+          New-Item -ItemType Directory -Path "dist/$name" | Out-Null
+          Copy-Item "target/$env:TARGET/release/dllchecker.exe", README.md, LICENSE -Destination "dist/$name"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          Remove-Item -Recurse "dist/$name"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          # The sha256sum format, ended by LF so that `sha256sum -c` accepts it.
+          Set-Content -Path "dist/$name.zip.sha256" -Value "$hash  $name.zip`n" -NoNewline
+          Get-ChildItem dist
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # The release already exists, for example because it was drafted on GitHub before
+            # the tag was pushed: attach the files to it.
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag
+          fi

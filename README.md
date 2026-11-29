@@ -1,5 +1,9 @@
 # dllchecker
 
+[![Unit tests](https://github.com/Jafie/DLL_Walker/actions/workflows/ci.yml/badge.svg)](https://github.com/Jafie/DLL_Walker/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Language: Rust](https://img.shields.io/badge/language-Rust-orange.svg?logo=rust)](https://www.rust-lang.org)
+
 Finds the DLLs that a Windows application needs but cannot load.
 
 `dllchecker` reads the PE headers of a Windows `.exe` or `.dll` and looks up every DLL
@@ -12,6 +16,13 @@ deploy it.
 
 - Rust 1.88 or later, to build.
 - Windows, to run: DLLs are looked up in the Windows system directories.
+
+## Download
+
+Each [release](https://github.com/Jafie/DLL_Walker/releases) comes with a ready-to-run 64-bit
+Windows build: download `dllchecker-<version>-x86_64-pc-windows-msvc.zip` and extract
+`dllchecker.exe`. The `.sha256` file next to it holds the checksum of the archive, which you can
+compare with the output of `Get-FileHash <archive>` in PowerShell.
 
 ## Build
 
@@ -186,6 +197,24 @@ this README are checked by the tests, so update them together with the output fo
 | `src/resolver.rs` | Search order and DLL lookup on disk                                   |
 | `src/walker.rs`   | Recursive walk building the dependency tree and the found/missing lists |
 | `src/render.rs`   | Colored tree and summary output                                       |
+
+### Continuous integration and releases
+
+Two GitHub Actions workflows run on Windows:
+
+- [`ci.yml`](.github/workflows/ci.yml) runs the unit tests on every push to a branch and on every
+  pull request. The badge at the top of this README shows the result for the default branch.
+- [`release.yml`](.github/workflows/release.yml) runs when a tag is pushed. It runs the tests,
+  builds the release binary, checks that it does not depend on the Visual C++ runtime, and
+  publishes a GitHub release named after the tag, with the zip archive and its checksum attached.
+
+To publish a release, set `version` in `Cargo.toml` first, since `dllchecker --version` prints it,
+then push a tag for that commit:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
 
 ## License
 

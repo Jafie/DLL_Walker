@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Recursively lists the DLL dependencies of a Windows .exe or .dll"
 license = "MIT"
-repository = "https://github.com/Jafie/MFK-Header-Checker"
+repository = "https://github.com/Jafie/DLL_Walker"
 readme = "README.md"
 
 [target.'cfg(windows)'.dependencies]
