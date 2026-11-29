@@ -71,7 +71,13 @@ fn check(options: &Options, stdout_is_terminal: bool, out: &mut impl Write) -> u
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let resolver = Resolver::new(target.parent().unwrap_or(Path::new(".")), info.is_64bit);
-    let report = walker::walk(&name, &info, &resolver, options.run_time);
+    let report = match walker::walk(&name, &info, &resolver, options.run_time) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("error: cannot inspect '{}': {err}", target.display());
+            return EXIT_ERROR;
+        }
+    };
 
     let no_color = env::var_os("NO_COLOR");
     let palette = Palette::new(render::use_color(
@@ -173,6 +179,19 @@ mod tests {
             output.contains("(32-bit)\n└── dep-5f3a.dll  NOT FOUND\n"),
             "{output}"
         );
+    }
+
+    #[test]
+    fn dependency_tree_too_deep_exits_with_error() {
+        let dir = TempDir::new("check-too-deep");
+        dir.write("app.exe", &pe_image(true, &["d0.dll"], &[]));
+        for i in 0..walker::MAX_DEPTH {
+            let next = format!("d{}.dll", i + 1);
+            dir.write(&format!("d{i}.dll"), &pe_image(true, &[&next], &[]));
+        }
+        let (code, output) = check_app(&dir, &[]);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(output.is_empty(), "{output}");
     }
 
     #[test]

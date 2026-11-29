@@ -1,5 +1,6 @@
 //! Prints a [`Report`]: the inspected file, the dependency tree, and the summary lines.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, Write};
@@ -147,13 +148,44 @@ impl Palette {
         }
     }
 
+    /// Every piece of output goes through here, so this is also where the characters that a
+    /// terminal would act on are escaped (see [`escape_controls`]).
     fn paint(&self, sgr: &str, text: &str) -> String {
+        let text = escape_controls(text);
         if self.enabled && !text.is_empty() {
             format!("\x1b[{sgr}m{text}\x1b[0m")
         } else {
-            text.to_owned()
+            text.into_owned()
         }
     }
+}
+
+/// Replaces each character that a terminal would act on rather than print with its `\u{..}`
+/// escape: control characters, which start escape sequences, move the cursor or erase text,
+/// and bidirectional formatting characters, which reorder the text around them. DLL names come
+/// from the inspected file, so they must not be able to rewrite or disguise the output.
+fn escape_controls(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_unsafe) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if is_unsafe(c) {
+            escaped.extend(c.escape_unicode());
+        } else {
+            escaped.push(c);
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+/// Control characters (C0, DEL and C1) and the Unicode bidirectional formatting characters.
+fn is_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// Turns on ANSI escape processing for the Windows console. Returns false only when the
@@ -204,7 +236,7 @@ mod tests {
         let Ok(Command::Run(options)) = cli::parse_args(&args) else {
             panic!("invalid arguments {args:?}");
         };
-        let report = walker::walk("app.exe", root, resolver, options.run_time);
+        let report = walker::walk("app.exe", root, resolver, options.run_time).unwrap();
         let root = Root {
             name: "app.exe",
             path: Path::new(r"C:\app\app.exe"),
@@ -290,6 +322,58 @@ mod tests {
         );
         assert_eq!(Palette { enabled: true }.paint(RED, ""), "");
         assert_eq!(Palette { enabled: false }.paint(RED, "x"), "x");
+    }
+
+    #[test]
+    fn deepest_tree_accepted_fits_in_the_main_thread_stack() {
+        // 1 MiB is the default stack of the main thread on Windows. A stack overflow aborts
+        // the whole test run, so reaching the assertion is the check.
+        let output = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                // d0.dll imports d1.dll, ..., and d{MAX_DEPTH - 1}.dll, at the limit, is missing.
+                let resolver = (0..walker::MAX_DEPTH - 1).fold(FakeResolver::default(), |r, i| {
+                    let next = format!("d{}.dll", i + 1);
+                    r.dll(&format!(r"C:\app\d{i}.dll"), &[&next], &[])
+                });
+                render_app(&["-v", "app.exe"], &pe_info(&["d0.dll"], &[]), &resolver)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(output.lines().count(), walker::MAX_DEPTH + 4, "{output}");
+    }
+
+    #[test]
+    fn terminal_control_characters_are_escaped() {
+        let plain = Palette { enabled: false };
+        assert_eq!(
+            plain.paint(RED, "a\x1b]0;t\x07\r\x1b[2K\n\u{7f}\u{9b}.dll"),
+            r"a\u{1b}]0;t\u{7}\u{d}\u{1b}[2K\u{a}\u{7f}\u{9b}.dll"
+        );
+        assert_eq!(
+            plain.paint(RED, "evil\u{202e}lld.exe"),
+            r"evil\u{202e}lld.exe"
+        );
+        assert_eq!(plain.paint(RED, "été.dll"), "été.dll");
+        assert_eq!(
+            Palette { enabled: true }.paint(RED, "\x1b"),
+            "\x1b[91m\\u{1b}\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn dll_names_cannot_inject_lines_or_escape_sequences() {
+        let forged = format!("x.dll\r\x1b[2K\x1b[92m{ALL_FOUND_MESSAGE}\x1b[0m\n");
+        let root = pe_info(&[&forged], &[]);
+        let output = render_app(&["-vs", "app.exe"], &root, &FakeResolver::default());
+        assert!(!output.contains(['\x1b', '\r']), "{output:?}");
+        // Header, tree node, blank line, found list, not found list, result.
+        assert_eq!(output.lines().count(), 6, "{output}");
+        assert!(
+            output.ends_with(&format!("{MISSING_MESSAGE}\n")),
+            "{output}"
+        );
     }
 
     #[test]

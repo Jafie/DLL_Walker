@@ -54,6 +54,12 @@ impl Resolve for Resolver {
         if is_api_set(name) {
             return Resolution::ApiSet;
         }
+        // The name comes from the inspected file, so it must not be able to point anywhere but
+        // into the search directories: an absolute path, `..`, a device, or a UNC path, which
+        // would connect to a remote server and send it the user's credentials.
+        if !is_plain_file_name(name) {
+            return Resolution::NotFound;
+        }
         for dir in &self.dirs {
             let path = dir.join(name);
             if !path.is_file() {
@@ -111,6 +117,36 @@ pub fn is_api_set(name: &str) -> bool {
     name.starts_with("api-ms-win-") || name.starts_with("ext-ms-")
 }
 
+/// Tells whether `name` is a plain file name, which stays inside the directory it is joined to:
+/// not empty, not `.` or `..`, without a path separator, a drive or stream colon, a wildcard,
+/// another character that Windows forbids in file names, or a control character, and not a
+/// device name.
+fn is_plain_file_name(name: &str) -> bool {
+    const FORBIDDEN: [char; 9] = ['\\', '/', ':', '<', '>', '"', '|', '?', '*'];
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c.is_control() || FORBIDDEN.contains(&c))
+        && !is_device_name(name)
+}
+
+/// Tells whether Windows opens a device rather than a file for `name`, as it does for `NUL`,
+/// `COM1` or `CONOUT$`, even when an extension follows (`nul.dll`).
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => ["COM", "LPT"].iter().any(|port| {
+            stem.strip_prefix(port).is_some_and(|number| {
+                matches!(number.as_bytes(), [b'0'..=b'9']) || matches!(number, "¹" | "²" | "³")
+            })
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -147,6 +183,63 @@ mod tests {
             resolver.resolve("api-ms-win-core-file-l1-1-0.dll"),
             Resolution::ApiSet
         ));
+    }
+
+    #[test]
+    fn only_plain_file_names_are_accepted() {
+        for name in [
+            "kernel32.dll",
+            "Qt6Core.dll",
+            "my lib.v2.dll",
+            "été.dll",
+            "nullable.dll",
+        ] {
+            assert!(is_plain_file_name(name), "{name} should be accepted");
+        }
+        let rejected = [
+            "",
+            ".",
+            "..",
+            r"C:\Windows\System32\kernel32.dll",
+            r"\\attacker\share\x.dll",
+            r"\\?\C:\x.dll",
+            r"..\x.dll",
+            "../x.dll",
+            r"\x.dll",
+            "C:x.dll",
+            "x.dll:stream",
+            "x*.dll",
+            "x\u{1b}.dll",
+            "x\n.dll",
+            "NUL",
+            "nul.dll",
+            "Con .dll",
+            "COM1.dll",
+            "lpt9",
+            "COM¹.dll",
+            "conout$",
+        ];
+        for name in rejected {
+            assert!(!is_plain_file_name(name), "{name:?} should be rejected");
+        }
+        assert!(is_plain_file_name("COM10.dll") && is_plain_file_name("console.dll"));
+    }
+
+    #[test]
+    fn names_that_are_not_plain_file_names_are_not_looked_up() {
+        let temp = TempDir::new("resolver-traversal");
+        let outside = temp.write("outside/foo.dll", &pe_image(true, &[], &[]));
+        fs::create_dir_all(temp.path().join("dlls")).unwrap();
+        let resolver = resolver(&temp, &["dlls"], true);
+
+        // Each name leads to an existing, valid image, but outside the search directories.
+        let absolute = outside.to_str().unwrap();
+        for name in [absolute, r"..\outside\foo.dll", "../outside/foo.dll"] {
+            assert!(
+                matches!(resolver.resolve(name), Resolution::NotFound),
+                "{name}"
+            );
+        }
     }
 
     #[test]

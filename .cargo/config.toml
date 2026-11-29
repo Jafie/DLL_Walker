@@ -1,0 +1,6 @@
+# Link the C runtime statically on MSVC targets. Otherwise the binary imports VCRUNTIME140.dll,
+# which Windows does not protect as a known DLL: a copy planted next to dllchecker.exe, or in
+# the current directory on a machine without the Visual C++ redistributable (for example the
+# directory of the application being inspected), would be loaded and run by the checker.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

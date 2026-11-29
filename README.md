@@ -22,6 +22,12 @@ cargo build --release
 The binary is written to `target/release/dllchecker.exe`. On 64-bit Windows, keep the
 default 64-bit build (see [Limitations](#limitations)).
 
+The C runtime is linked statically (see `.cargo/config.toml`), so the binary needs no Visual C++
+redistributable and imports only Windows system DLLs, which a copy in the current directory
+cannot replace. Setting `RUSTFLAGS` overrides this configuration, so add
+`-C target-feature=+crt-static` to it if you set it. As for any program, keep `dllchecker.exe`
+in a directory that only you can write to, since Windows looks for DLLs there first.
+
 ## Usage
 
 ```sh
@@ -100,6 +106,9 @@ DLLs are missing for this application
   `DLLs are missing for this application`. Otherwise it is a green
   `All dependencies found, application can be launched`. Missing delay-loaded DLLs only count with `-r`.
 - A list with nothing in it is shown as `-`, for example `Found (0): -`.
+- Characters that a terminal would act on instead of printing, such as control characters and
+  bidirectional formatting characters, are shown as escapes, for example `\u{1b}`. DLL names
+  come from the inspected file, so this keeps them from rewriting or disguising the output.
 
 Colors are turned off automatically when the output is redirected, when `NO_COLOR` is set to a
 non-empty value, or when you pass `--no-color`.
@@ -118,6 +127,12 @@ Each DLL is looked up the way the Windows loader does it:
 A file with the right name is skipped when it has the wrong bitness (32-bit vs 64-bit) or is not
 a valid PE image, and the search moves on to the next directory.
 
+Only plain file names are looked up. A name that is a path (`C:\x.dll`, `..\x.dll`,
+`\\server\share\x.dll`), contains a character that Windows does not allow in file names, or is a
+device name (`NUL`, `COM1.dll`) is reported as not found, and nothing is opened for it. A
+crafted file therefore cannot make the checker read outside the search directories or connect to
+a remote share.
+
 Dependencies at every depth are searched from the directory of the inspected file, as the loader
 does for an application. When you inspect a DLL, its directory stands in for the directory of
 the application that loads it.
@@ -128,7 +143,7 @@ the application that loads it.
 |------|---------------------------------------------------------------------------------------|
 | 0    | All dependencies were found, or `--help` / `--version` was printed                    |
 | 1    | At least one DLL was not found                                                        |
-| 2    | Invalid arguments, a file that cannot be read or is not a valid PE image, or an output error |
+| 2    | Invalid arguments, a file that cannot be read or is not a valid PE image, a dependency tree deeper than 256 levels, or an output error |
 
 Only the DLLs that were checked count: startup DLLs by default, delay-loaded ones too with `-r`.
 
@@ -146,6 +161,12 @@ The check is static: it predicts what the loader will do from the files on disk.
   ignored, and `PATH` is the one of the shell running the checker.
 - A 32-bit build of the checker cannot check 64-bit files: on 64-bit Windows, its access to
   `System32` is redirected to `SysWOW64`, so the 64-bit system DLLs appear as not found.
+- The dependency tree is limited to 256 levels, to keep a crafted chain of DLLs from exhausting
+  the stack. Real applications stay far below it: `explorer.exe` and every DLL it can load,
+  delay-loaded ones included, form a tree of about 45 levels.
+- Symbolic links are followed, as the loader does. A link planted in the application directory
+  can therefore point the checker at another file, or at a network share if your system's
+  symbolic link evaluation settings allow it (`fsutil behavior query SymlinkEvaluation`).
 
 ## Development
 

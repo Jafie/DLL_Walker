@@ -1,6 +1,7 @@
 //! Recursively walks a PE file's DLL imports and builds the dependency tree.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::path::PathBuf;
 
 use crate::pe::{Import, PeInfo};
@@ -54,6 +55,23 @@ impl Report {
     }
 }
 
+/// Deepest dependency tree accepted, in levels below the inspected file. Real trees stay far
+/// below it (about 45 levels for `explorer.exe` with its delay-loaded DLLs), while a crafted
+/// chain of thousands of DLLs would otherwise overflow the stack of the recursive walk.
+pub const MAX_DEPTH: usize = 256;
+
+/// The dependency tree is deeper than [`MAX_DEPTH`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct TooDeep;
+
+impl fmt::Display for TooDeep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the dependency tree is deeper than {MAX_DEPTH} levels")
+    }
+}
+
+impl std::error::Error for TooDeep {}
+
 /// What the first visit of a DLL name concluded.
 #[derive(Clone, Copy)]
 enum Seen {
@@ -67,12 +85,14 @@ enum Seen {
 ///
 /// With `include_delay` false, delay-loaded imports are skipped at every level, along with
 /// everything reachable only through them, so the report covers what loads at startup.
+///
+/// Fails when the tree would be deeper than [`MAX_DEPTH`].
 pub fn walk(
     root_name: &str,
     root: &PeInfo,
     resolver: &impl Resolve,
     include_delay: bool,
-) -> Report {
+) -> Result<Report, TooDeep> {
     let mut walker = Walker {
         resolver,
         include_delay,
@@ -84,12 +104,12 @@ pub fn walk(
     walker
         .seen
         .insert(root_name.to_ascii_lowercase(), Seen::Found);
-    let dependencies = walker.children(root);
-    Report {
+    let dependencies = walker.children(root, 1)?;
+    Ok(Report {
         dependencies,
         found: walker.found,
         missing: walker.missing,
-    }
+    })
 }
 
 struct Walker<'a, R> {
@@ -101,16 +121,23 @@ struct Walker<'a, R> {
 }
 
 impl<R: Resolve> Walker<'_, R> {
-    fn children(&mut self, info: &PeInfo) -> Vec<Node> {
-        let include_delay = self.include_delay;
-        info.imports
-            .iter()
-            .filter(|import| include_delay || !import.delay)
-            .map(|import| self.visit(import))
-            .collect()
+    /// Nodes for the imports of `info`, which sit `depth` levels below the inspected file.
+    fn children(&mut self, info: &PeInfo, depth: usize) -> Result<Vec<Node>, TooDeep> {
+        // A plain loop keeps the stack frame of each level small, also in debug builds.
+        let mut nodes = Vec::new();
+        for import in &info.imports {
+            if import.delay && !self.include_delay {
+                continue;
+            }
+            if depth > MAX_DEPTH {
+                return Err(TooDeep);
+            }
+            nodes.push(self.visit(import, depth)?);
+        }
+        Ok(nodes)
     }
 
-    fn visit(&mut self, import: &Import) -> Node {
+    fn visit(&mut self, import: &Import, depth: usize) -> Result<Node, TooDeep> {
         let key = import.name.to_ascii_lowercase();
         let (status, children) = match self.seen.get(&key).copied() {
             Some(Seen::Found) => (Status::SeeAbove, Vec::new()),
@@ -128,16 +155,16 @@ impl<R: Resolve> Walker<'_, R> {
                 Resolution::Found { path, info } => {
                     // Record before recursing so cycles terminate.
                     self.record(key, Seen::Found, &import.name);
-                    (Status::Found(path), self.children(&info))
+                    (Status::Found(path), self.children(&info, depth + 1)?)
                 }
             },
         };
-        Node {
+        Ok(Node {
             name: import.name.clone(),
             delay: import.delay,
             status,
             children,
-        }
+        })
     }
 
     fn record(&mut self, key: String, seen: Seen, name: &str) {
@@ -194,7 +221,8 @@ mod tests {
             &pe_info(&["a.dll", "b.dll"], &[]),
             &resolver,
             false,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             outline(&report.dependencies),
@@ -213,7 +241,7 @@ mod tests {
         let resolver = FakeResolver::default()
             .dll(r"C:\app\a.dll", &["b.dll"], &[])
             .dll(r"C:\app\b.dll", &["a.dll", "APP.EXE"], &[]);
-        let report = walk("app.exe", &pe_info(&["a.dll"], &[]), &resolver, false);
+        let report = walk("app.exe", &pe_info(&["a.dll"], &[]), &resolver, false).unwrap();
 
         assert_eq!(
             outline(&report.dependencies),
@@ -230,7 +258,8 @@ mod tests {
             &pe_info(&["gone.dll", "a.dll"], &[]),
             &resolver,
             false,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             outline(&report.dependencies),
@@ -247,12 +276,12 @@ mod tests {
             .dll(r"C:\app\lazy.dll", &["only-via-lazy.dll"], &[]);
         let root = pe_info(&["a.dll"], &["gone.dll"]);
 
-        let startup = walk("app.exe", &root, &resolver, false);
+        let startup = walk("app.exe", &root, &resolver, false).unwrap();
         assert_eq!(outline(&startup.dependencies), "a.dll\n");
         assert_eq!(resolver.lookups(), ["a.dll"]);
         assert!(startup.missing.is_empty());
 
-        let run_time = walk("app.exe", &root, &resolver, true);
+        let run_time = walk("app.exe", &root, &resolver, true).unwrap();
         assert_eq!(
             outline(&run_time.dependencies),
             "a.dll\n  lazy.dll [delay]\n    only-via-lazy.dll NOT FOUND\ngone.dll [delay] NOT FOUND\n"
@@ -270,13 +299,44 @@ mod tests {
             &pe_info(&["KERNEL32.dll", "a.dll"], &[]),
             &resolver,
             false,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             outline(&report.dependencies),
             "KERNEL32.dll\na.dll\n  kernel32.dll (see above)\n"
         );
         assert_eq!(names(&report.found), ["a.dll", "KERNEL32.dll"]);
+    }
+
+    #[test]
+    fn trees_deeper_than_the_limit_are_rejected() {
+        // d0.dll imports d1.dll, which imports d2.dll, ... up to d{last}.dll, which is missing.
+        let chain = |last: usize| {
+            let resolver = (0..last).fold(FakeResolver::default(), |resolver, i| {
+                let next = format!("d{}.dll", i + 1);
+                resolver.dll(&format!(r"C:\app\d{i}.dll"), &[&next], &[])
+            });
+            (pe_info(&["d0.dll"], &[]), resolver)
+        };
+
+        // d0.dll sits at level 1, so the missing d256.dll would be at level 257.
+        let (root, resolver) = chain(MAX_DEPTH);
+        assert_eq!(
+            walk("app.exe", &root, &resolver, false).unwrap_err(),
+            TooDeep
+        );
+
+        // One DLL less, and the missing DLL sits exactly at the limit.
+        let (root, resolver) = chain(MAX_DEPTH - 1);
+        let report = walk("app.exe", &root, &resolver, false).unwrap();
+        assert_eq!(names(&report.missing), [format!("d{}.dll", MAX_DEPTH - 1)]);
+
+        // A found DLL at the limit is fine too, as long as it imports nothing.
+        let leaf = format!(r"C:\app\d{}.dll", MAX_DEPTH - 1);
+        let resolver = resolver.dll(&leaf, &[], &[]);
+        let report = walk("app.exe", &root, &resolver, false).unwrap();
+        assert!(report.missing.is_empty());
     }
 
     #[test]
@@ -294,7 +354,7 @@ mod tests {
             ],
             &[],
         );
-        let report = walk("app.exe", &root, &resolver, false);
+        let report = walk("app.exe", &root, &resolver, false).unwrap();
 
         // b.dll is "(see above)" as a direct import, since a.dll reached it first.
         assert_eq!(
